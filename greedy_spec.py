@@ -30,7 +30,12 @@ primes it for free. It is therefore *biased* — three layers asked to predict w
 six would — which costs acceptance rate and nothing else, since a wrong guess is
 discarded rather than believed.
 
-The draft's cost is the whole question, so the bench also runs an *oracle*: the
+The draft's cost is the whole question, so the bench measures it directly: a
+guess timed with the draft alone, no target pass in the loop, and the accepted
+rate that price implies. Each row prints the bar it was up against, so a loss is
+stated as a price rather than as a draft that guessed badly.
+
+It also runs an *oracle*: the
 target's own continuation, handed over as guesses, costing no pass at all. Every
 guess is right, so a round returns one more token per target pass than the plain
 loop does. That rate is the ceiling — what speculation would reach here if
@@ -59,6 +64,7 @@ this short moves the number.
 
 import argparse
 import os
+import time
 
 import torch
 
@@ -312,6 +318,76 @@ def greedy_uncached(model, ids, window, count):
 
 
 # ------------------------------------------------------------------- bench
+def break_even(guess_seconds, verify_seconds, target_seconds, guesses):
+    """The accepted-guess rate at which a round stops losing money.
+
+    A round spends `guesses` draft passes and one verification pass over
+    `guesses + 1` tokens, and returns one token plus the guesses that survived —
+    the free token being the target's own prediction after the last accepted
+    guess. So it pays when `kept * target > guesses * guess + verify - target`,
+    and the bar is that over `guesses * target`.
+
+    Two things fall out of it. Verification is dearer than one token, which is a
+    cost the draft never seems to be charged for. And the free token is a
+    discount: a round that accepts nothing still returns one token, so only the
+    spent-minus-saved difference has to be won back.
+    """
+    if target_seconds <= 0.0 or guesses <= 0:
+        return 1.0
+    spend = guesses * guess_seconds + verify_seconds - target_seconds
+    return max(0.0, min(1.0, spend / (guesses * target_seconds)))
+
+
+@torch.inference_mode()
+def guess_cost(model, ids, window, draft_layers, guesses, reps=3):
+    """Seconds one guess costs, timed with the draft alone.
+
+    No verification and no target pass, so the number is the draft's price and
+    not a mix of its price and its accuracy. The draft runs in its steady state —
+    a token pending, the target's cache to copy from — because the first round of
+    a decode pays a priming pass the others do not, and a bar set by the worst
+    case would be the wrong bar for a reply of any length.
+    """
+    decoder = GreedySpeculativeDecoder(model, ids, window,
+                                       draft_layers=draft_layers,
+                                       guesses=guesses)
+    decoder.round()                 # a real round, so a token is pending
+    if decoder.pending is not None and len(decoder.cache) + 1 > decoder.window:
+        decoder._reanchor()         # the draft has to have somewhere to write
+    best = float("inf")
+    for _ in range(max(1, int(reps))):
+        started = time.perf_counter()
+        made = decoder._draft(guesses)
+        elapsed = time.perf_counter() - started
+        if len(made) != guesses:
+            raise RuntimeError("the draft made fewer guesses than it was asked")
+        best = min(best, elapsed / guesses)
+    return best
+
+
+@torch.inference_mode()
+def target_pass_cost(model, ids, window, tokens=1, reps=3):
+    """Seconds a pass over `tokens` tokens costs, with the prompt cached.
+
+    This is the work a guess has to save to be worth making. One token is what
+    the cached loop pays per token; `guesses + 1` is what one verification pass
+    costs, and it is not the same number — the difference is charged to the
+    draft by nothing else in this file.
+    """
+    tokens = max(1, min(int(tokens), max(1, window - 1)))
+    cache = model.new_cache()
+    idx = torch.tensor([ids[-max(1, window - tokens):]], dtype=torch.long)
+    model(idx, cache=cache)
+    feed = torch.tensor([[ids[-1]] * tokens], dtype=torch.long)
+    best = float("inf")
+    for _ in range(max(1, int(reps))):
+        scratch = cache.copy_prefix(model.n_layer)
+        started = time.perf_counter()
+        model(feed, cache=scratch, pos_offset=len(scratch))
+        best = min(best, time.perf_counter() - started)
+    return best
+
+
 def measure(model, ids, window, args):
     """Time the baselines and every draft setting, and check the text.
 
@@ -331,9 +407,34 @@ def measure(model, ids, window, args):
         )
 
     print(f"{tokens} tokens per run, best of {args.reps}, window {window}\n")
+
+    # What the round costs, before the sweep. A row's rate mixes the draft's
+    # price with its accuracy, and that mix says nothing about another machine;
+    # these prices do, so each row below is judged against its own bar. Many
+    # repeats, because a pass here is under a millisecond and best-of-three on a
+    # shared machine is mostly noise.
+    depths = [int(x) for x in args.draft_layers.split(",") if x.strip()]
+    cost_reps = max(10, args.reps * 5)
+    full = target_pass_cost(model, ids, window, 1, cost_reps)
+    verify = {k: target_pass_cost(model, ids, window, k + 1, cost_reps)
+              for k in guesses_list}
+    prices = {(layers, k): guess_cost(model, ids, window, layers, k, cost_reps)
+              for layers in depths for k in guesses_list}
+    print(f"{'what a round costs':24s} {'ms':>6s}  {'of a token':>10s}")
+    print(f"{'a target pass':24s} {full * 1000:6.2f}  {1.0:9.2f}x")
+    for layers in depths:
+        cost = prices[(layers, largest)]
+        print(f"{f'a {layers}L guess':24s} {cost * 1000:6.2f}  "
+              f"{cost / full:9.2f}x")
+    for k in guesses_list:
+        print(f"{f'verifying {k + 1} tokens':24s} {verify[k] * 1000:6.2f}  "
+              f"{verify[k] / full:9.2f}x")
+    print(f"  guesses measured {largest} ahead, best of {cost_reps}")
+    print()
+
     print(f"{'mode':26s} {'tokens/s':>9s} {'vs cached':>10s} {'vs uncached':>12s}"
           f"   detail")
-    print("-" * 92)
+    print("-" * 100)
 
     from bench_decode import best_of
 
@@ -353,7 +454,7 @@ def measure(model, ids, window, args):
     print(f"{'cached':26s} {rate_cached:9.0f} {1.0:9.2f}x "
           f"{rate_cached / rate_uncached:11.2f}x   one pass per token")
 
-    for layers in [int(x) for x in args.draft_layers.split(",") if x.strip()]:
+    for layers in depths:
         for guesses in guesses_list:
             def run(layers=layers, guesses=guesses):
                 decoder = GreedySpeculativeDecoder(
@@ -368,12 +469,14 @@ def measure(model, ids, window, args):
             if result != "identical":
                 mismatches += 1
             label = f"spec {layers}L/{guesses} ahead"
+            bar = break_even(prices[(layers, guesses)], verify[guesses], full,
+                             guesses)
             print(f"{label:26s} {rate:9.0f} {rate / rate_cached:9.2f}x "
                   f"{rate / rate_uncached:11.2f}x   "
                   f"{accepted / max(proposed, 1):4.0%} accepted "
                   f"({accepted}/{proposed}), "
                   f"{(accepted + rounds) / max(rounds, 1):.2f} tok/round, "
-                  f"{passes} passes, {result}")
+                  f"{passes} passes, bar {bar:.0%}, {result}")
 
     # The ceiling: the target's own continuation, handed over as guesses for
     # nothing. Every guess is right, so this is the most speculation could ever

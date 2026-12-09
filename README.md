@@ -329,28 +329,55 @@ string or it does not.
 guess was worth:
 
 ```
+what a round costs           ms  of a token
+a target pass              1.85       1.00x
+a 1L guess                 0.48       0.26x
+a 2L guess                 0.88       0.48x
+a 3L guess                 1.28       0.69x
+verifying 3 tokens         2.30       1.24x
+verifying 5 tokens         2.89       1.56x
+verifying 7 tokens         2.74       1.48x
+
 mode                        tokens/s  vs cached   detail
-uncached                          62     0.46x     re-reads the window
-cached                           134     1.00x     one pass per token
-spec 3L/2 ahead                  113     0.84x     71% accepted, 2.43 tok/round, 15 passes
-spec 3L/6 ahead                   39     0.29x     33% accepted, 3.00 tok/round, 13 passes
-oracle 2 ahead                   243     1.81x     free and always right, 12 passes
-oracle 4 ahead                   412     3.06x     free and always right, 8 passes
-oracle 6 ahead                   483     3.60x     free and always right, 6 passes
+uncached                         193     0.48x     re-reads the window
+cached                           401     1.00x     one pass per token
+spec 1L/2 ahead                  369     0.92x     47% accepted, 1.94 tok/round, bar 47%
+spec 1L/4 ahead                  323     0.80x     33% accepted, 2.33 tok/round, bar 41%
+spec 1L/6 ahead                  252     0.63x     22% accepted, 2.33 tok/round, bar 34%
+spec 2L/2 ahead                  266     0.66x     44% accepted, 1.89 tok/round, bar 71%
+spec 2L/4 ahead                  223     0.56x     30% accepted, 2.19 tok/round, bar 65%
+spec 2L/6 ahead                  190     0.47x     20% accepted, 2.19 tok/round, bar 56%
+spec 3L/2 ahead                  316     0.79x     71% accepted, 2.43 tok/round, bar 95%
+spec 3L/4 ahead                  243     0.61x     44% accepted, 2.77 tok/round, bar 86%
+spec 3L/6 ahead                  202     0.50x     33% accepted, 3.00 tok/round, bar 77%
+oracle 2 ahead                   837     2.09x     free and always right, 12 passes
+oracle 4 ahead                  1071     2.67x     free and always right, 8 passes
+oracle 6 ahead                  1500     3.74x     free and always right, 6 passes
 ```
 
 All nine draft settings — three depths by three lookaheads — reproduced the
 cached baseline token for token. That is the property worth having: the draft's
 accuracy changes the speed and never the text, because a guess the target
 disagrees with is discarded, not written. And it lost anyway. The best row is
-three layers guessing two ahead at 0.84x, because on this CPU the draft's serial
-passes cost more than the verification saves.
+one layer guessing two ahead at 0.92x — the cheapest draft there is, and still
+just under the cache it has to beat.
+
+The `bar` column is what the round's own prices say it must clear. A round
+spends one pass over every guess plus one pass to verify them, and returns one
+token even when every guess is wrong, so the bar is `(guesses × guess + verify
+− token) / (guesses × token)`. Built from three measured numbers, it says the
+same thing for every row: a 1L guess costs a quarter of a target pass, a 3L
+guess two thirds, and verifying five tokens costs 1.56 of a pass — a price
+nothing else in the bench charges to the draft. Three layers guessing two ahead
+therefore needs **95%** acceptance to pay, and is right 71% of the time. That is
+why it lost, and it is a fact about prices rather than about the draft guessing
+badly; it moves to another machine as three numbers instead of as a depth.
 
 The oracle rows are there to say whether that is a fact about the machine or
 about the draft. Handed the target's own continuation, and spending nothing to
-produce it, the decoder reaches **3.60x** at six guesses ahead: 32 tokens in six
+produce it, the decoder reaches **3.74x** at six guesses ahead: 32 tokens in six
 target passes instead of thirty-two, every guess accepted, 6.60 tokens per
-round. So free drafting has 3.6x of headroom here, and the layer-truncated draft
+round. So free drafting has 3.7x of headroom here, and the layer-truncated draft
 is spending all of it to be right 33–71% of the time. The draft worth trying next
 is the one that costs no forward pass at all — an n-gram or prompt-lookup drafter
 — not a deeper one.
@@ -365,9 +392,9 @@ tests hold it to that: 40 tokens past a 32-token window, three refreshes, six
 draft settings, against the server's own `infer.Decoder`. The bench itself stays
 inside the window, where a slide cannot confound the rate it is measuring. And
 the same two-thread machine that made `--sustained` necessary moves these
-numbers between runs — the uncached row has read 62 and 79 tokens/s on different
-afternoons — so read the ratio to `cached` and the pass counts, not the
-absolute rate.
+numbers between runs — the uncached row has read 62, 79 and 193 tokens/s in
+different sessions, and `cached` 134 and 401 — so read the ratio to `cached`,
+the pass counts and the bar, not the absolute rate.
 
 ### Serving several replies at once
 

@@ -17,8 +17,8 @@ import unittest
 import torch
 
 import infer
-from greedy_spec import (GreedySpeculativeDecoder, greedy_cached,
-                         greedy_uncached, verdict)
+from greedy_spec import (GreedySpeculativeDecoder, break_even, greedy_cached,
+                         greedy_uncached, guess_cost, verdict)
 from model import GPT
 
 VOCAB = 32
@@ -338,6 +338,47 @@ class TheOracleIsTheCeiling(unittest.TestCase):
                                            guesses=6, oracle=short)
         produced = list(decoder.tokens(self.count))
         self.assertEqual(len(produced), self.count)
+
+
+class TheBarSaysWhyItLost(unittest.TestCase):
+    """A row's rate mixes the draft's price with its accuracy, and the mix
+    carries to no other machine. The bar is the price alone, so a row that
+    missed it would have lost at any accuracy, on this machine, at that price.
+    """
+
+    def setUp(self):
+        self.model = toy_model(seed=3)
+        self.ids = [1, 5, 9, 3, 7, 2]
+
+    def test_the_bar_charges_the_guesses_and_the_verification(self):
+        # Half a pass a guess, a verification the price of one token, two
+        # guesses: spend 1 + 1 - 1 = 1 target pass over two guesses, so 50%.
+        self.assertAlmostEqual(break_even(0.5, 1.0, 1.0, 2), 0.5)
+        # A verification dearer than one token raises the bar.
+        self.assertGreater(break_even(0.5, 1.5, 1.0, 2),
+                           break_even(0.5, 1.0, 1.0, 2))
+
+    def test_a_guess_as_dear_as_a_pass_has_to_always_be_right(self):
+        self.assertEqual(break_even(1.0, 1.0, 1.0, 4), 1.0)
+        # Dearer than the pass it saves cannot pay, so the bar is still 100%.
+        self.assertEqual(break_even(3.0, 1.0, 1.0, 4), 1.0)
+        # A target too fast to time sets a bar nothing can clear.
+        self.assertEqual(break_even(0.5, 1.0, 0.0, 2), 1.0)
+        # No guesses is no accepted rate at all.
+        self.assertEqual(break_even(0.5, 1.0, 1.0, 0), 1.0)
+
+    def test_a_free_draft_has_no_bar_because_the_free_token_pays(self):
+        # The oracle: nothing spent, and the round still returns one token per
+        # target pass, so no accepted guess is needed to break even.
+        self.assertEqual(break_even(0.0, 1.0, 1.0, 4), 0.0)
+
+    def test_measuring_the_draft_leaves_the_decode_alone(self):
+        # The price is measured by running real rounds, so it must not write.
+        want, _ = spec_decode(self.model, self.ids, 6)
+        cost = guess_cost(self.model, self.ids, BLOCK, 1, 4, reps=1)
+        self.assertGreater(cost, 0.0)
+        got, _ = spec_decode(self.model, self.ids, 6)
+        self.assertEqual(got, want)
 
 
 if __name__ == "__main__":
