@@ -45,7 +45,7 @@ mismatch ever stops being tolerable.
 | [`peek.py`](peek.py) | What the model is doing while it reads: attention, per-token surprise, the next-token distribution — a local page, read from the inside |
 | [`bench_decode.py`](bench_decode.py) | What the cache, speculation, batching and a sustained run actually buy, measured |
 | [`greedy_spec.py`](greedy_spec.py) | Greedy speculation: the target's exact text, what each guess cost, and the ceiling a free draft would reach |
-| [`test_greedy_spec.py`](test_greedy_spec.py) | The bench's tests: the text is identical, the check can fail, the baseline is the decoder the app serves |
+| [`test_greedy_spec.py`](test_greedy_spec.py) | The bench's tests: the text is identical inside and past the window, the check can fail, the baseline is the decoder the app serves |
 | [`test_all.py`](test_all.py) | The test suite (standard library only) — run it after any change |
 | [`test_peek.py`](test_peek.py) | The viewer's tests: capture is inert, attention stays causal, the API's shape |
 | [`archil_store.py`](archil_store.py) | A disk that outlives a run: the Archil SDK, configured from `ARCHIL_API_KEY` / `ARCHIL_REGION` / `ARCHIL_DISK_ID` |
@@ -355,11 +355,16 @@ is spending all of it to be right 33–71% of the time. The draft worth trying n
 is the one that costs no forward pass at all — an n-gram or prompt-lookup drafter
 — not a deeper one.
 
-Two caveats, both stated rather than buried. Every run stays inside the window,
-which is the only regime where the identity is unconditional; past `block_size`
-the decoder re-anchors and the text is then identical to a baseline that
-re-anchors at the same points, not to one that read a full window every token.
-And the same two-thread machine that made `--sustained` necessary moves these
+Two caveats, both stated rather than buried. Past `block_size` the target has no
+position left, so the window has to slide — and sliding is a choice that changes
+the text, because `infer.Decoder` re-reads `window - refresh + 1` tokens while a
+loop that re-reads the whole window emits different tokens from there on. This
+decoder makes `infer.Decoder`'s choice on `infer.Decoder`'s trigger, so its text
+past the window is the served decoder's text at the same `refresh`, and the
+tests hold it to that: 40 tokens past a 32-token window, three refreshes, six
+draft settings, against the server's own `infer.Decoder`. The bench itself stays
+inside the window, where a slide cannot confound the rate it is measuring. And
+the same two-thread machine that made `--sustained` necessary moves these
 numbers between runs — the uncached row has read 62 and 79 tokens/s on different
 afternoons — so read the ratio to `cached` and the pass counts, not the
 absolute rate.

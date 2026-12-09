@@ -39,11 +39,15 @@ what the draft is spending.
 
 The one thing the identity depends on is room. Positional embeddings were trained
 to `block_size`, so the target cannot verify guesses past the end of its window;
-if the decode runs long enough to fill it, `_reanchor` slides the window forward
-exactly as `infer.Decoder` does, and the text from that point matches a baseline
-that slides at the same points — not one that read a full window every token.
-Inside the window, which is where speculation is meant to run and where the bench
-stays, the guarantee is unconditional.
+if the decode runs long enough to fill it, the window has to slide. Sliding is a
+choice, and a text-changing one: a decoder that re-reads the whole window every
+token and one that re-reads `window - refresh + 1` of it do not produce the same
+tokens past `block_size`, so "identical" only means something once the reference
+is named. Here the reference is `infer.Decoder` — the decoder chat.py, serve.py
+and bench_decode.py actually run — and this decoder re-anchors on the same
+trigger, keeping the same `window - refresh + 1` tokens, so the text agrees with
+it past the window instead of merely inside it. Inside the window nothing slides
+and the guarantee needs no such qualification.
 
     .venv/bin/python greedy_spec.py                       # the BPE checkpoint
     .venv/bin/python greedy_spec.py --reps 5 --tokens 24
@@ -74,6 +78,11 @@ class GreedySpeculativeDecoder:
     machine — a deeper draft accepts more and costs more — so the bench sweeps
     them rather than picking one and calling it best.
 
+    `refresh` is the part of the window that is re-read at once when the window
+    fills, and it has to be the same number `infer.Decoder` is given: it decides
+    which positions each re-anchor drops, and so which text comes out past
+    `block_size`. The default is `infer.Decoder`'s own default.
+
     Counters, all of which the bench reports and the tests check:
       `rounds`          target passes that ran a speculation round
       `proposed`        tokens the draft guessed
@@ -82,11 +91,14 @@ class GreedySpeculativeDecoder:
     """
 
     def __init__(self, model, ids, window, draft_layers=2, guesses=4,
-                 oracle=None):
+                 oracle=None, refresh=None):
         if not ids:
             raise ValueError("cannot decode from an empty prompt")
         self.model = model.eval()
         self.window = max(2, int(window))
+        self.refresh = max(1, min(
+            int(refresh) if refresh else max(1, self.window // 4),
+            self.window))
         self.guesses = max(1, int(guesses))
         self.draft_layers = max(1, min(int(draft_layers), model.n_layer))
         self.ids = [int(t) for t in ids]
@@ -97,6 +109,7 @@ class GreedySpeculativeDecoder:
         self.cache = None
         self.logits = None
         self.pending = None      # emitted, but not yet a position in the cache
+        self.reads = 0           # full-window reads, re-anchors included
         self.rounds = 0
         self.proposed = 0
         self.accepted = 0
@@ -110,6 +123,7 @@ class GreedySpeculativeDecoder:
         self.cache = self.model.new_cache()
         idx = torch.tensor([tokens], dtype=torch.long)
         self.logits, _ = self.model(idx, cache=self.cache)
+        self.reads += 1
         self.target_passes += 1
 
     @torch.inference_mode()
@@ -118,13 +132,20 @@ class GreedySpeculativeDecoder:
 
     @torch.inference_mode()
     def _reanchor(self):
-        """Slide the window, leaving room for one pending token and the guesses.
+        """Slide the window exactly as `infer.Decoder` slides it.
 
-        This is the only place the identity guarantee weakens: the target is
-        then reading a shorter context than a full-window loop would, so its
-        argmax can differ. It happens once the decode outgrows `block_size`.
+        Same trigger and same count: `infer.Decoder` re-reads the last
+        `window - refresh + 1` tokens when the cache has no room for the next
+        one, so its model sees between `window - refresh + 1` and `window`
+        tokens. Matching that number — rather than leaving room for the guesses
+        — is what makes the text here that decoder's text past `block_size`.
+        Fewer guesses fit after a re-anchor, and the round simply proposes fewer
+        rather than reaching past the window.
+
+        The pending token is already the last element of `ids`, so re-reading
+        reads it back in and leaves nothing pending.
         """
-        keep = max(1, self.window - self.guesses - 1)
+        keep = max(1, self.window - self.refresh + 1)
         self._read(self.ids[-keep:])
         self.pending = None
 
@@ -171,22 +192,27 @@ class GreedySpeculativeDecoder:
     def round(self):
         """One verification pass. Returns the tokens it produced, in order."""
         base = len(self.cache)
-        shift = 0 if self.pending is None else 1
-        count = min(self.guesses, self.window - base - shift)
-        if count <= 0:
+        # Re-anchor on `infer.Decoder`'s trigger, and only that one: a token is
+        # waiting to be written and the next position does not exist. Sliding
+        # any earlier would drop context that decoder still reads.
+        if self.pending is not None and base + 1 > self.window:
             self._reanchor()
             base = len(self.cache)
-            shift = 0
-            count = min(self.guesses, self.window - base - 1)
-        if count <= 0:
-            # A window too small to hold even one guess: one plain greedy token.
+        shift = 0 if self.pending is None else 1
+        # The guesses have to fit inside the window too, so a full cache means
+        # fewer of them, never a pass past `block_size`.
+        count = max(0, min(self.guesses, self.window - base - shift))
+        if count == 0 and self.pending is None:
+            # Nothing to verify and no room to guess: the logits in hand came
+            # from a full read, so this token is the plain loop's, and the next
+            # round slides the window — exactly the order `infer.Decoder` uses.
             token = argmax_token(self.logits[:, -1, :])
             self.ids.append(token)
             self.pending = token
             self.rounds += 1
             return [token]
 
-        guesses = self._draft(count)
+        guesses = self._draft(count) if count else []
         verify = ([] if self.pending is None else [self.pending]) + guesses
         idx = torch.tensor([verify], dtype=torch.long)
         out, _ = self.model(idx, cache=self.cache, pos_offset=base)
@@ -233,17 +259,37 @@ class GreedySpeculativeDecoder:
 
 # --------------------------------------------------------------- baselines
 @torch.inference_mode()
-def greedy_cached(model, ids, window, count):
-    """The target alone, cache growing: the fast reference to beat."""
+def greedy_cached(model, ids, window, count, refresh=None):
+    """The target alone, cache growing: the fast reference to beat.
+
+    Past the window this re-anchors on `infer.Decoder`'s trigger and keeps
+    `infer.Decoder`'s `window - refresh + 1` tokens, so it is the decoder the
+    app serves at that `refresh` rather than a fast loop that happens to agree
+    with it inside the window. `refresh=1` is the strict slide-by-one window,
+    which is `greedy_uncached` and reads the whole window every token.
+    """
+    window = max(1, int(window))
+    refresh = max(1, min(int(refresh) if refresh else max(1, window // 4),
+                         window))
+    keep = max(1, window - refresh + 1)
     cache = model.new_cache()
     idx = torch.tensor([ids[-window:]], dtype=torch.long)
     logits, _ = model(idx, cache=cache)
+    context = list(ids)
     out = []
     for _ in range(count):
         token = argmax_token(logits[:, -1, :])
         out.append(token)
-        idx = torch.tensor([[token]], dtype=torch.long)
-        logits, _ = model(idx, cache=cache, pos_offset=len(cache))
+        context.append(token)
+        if len(cache) + 1 > window:
+            # No position left for this token, so the window slides: one read
+            # of the last `keep` tokens, this one included.
+            cache = model.new_cache()
+            idx = torch.tensor([context[-keep:]], dtype=torch.long)
+            logits, _ = model(idx, cache=cache)
+        else:
+            idx = torch.tensor([[token]], dtype=torch.long)
+            logits, _ = model(idx, cache=cache, pos_offset=len(cache))
     return out
 
 
@@ -272,8 +318,9 @@ def measure(model, ids, window, args):
     Returns the number of mismatches, so the caller can exit non-zero: a bench
     that prints a speedup over wrong text is worse than no bench.
     """
-    # Keep the whole run inside the window, which is where the identity
-    # guarantee holds and where speculative decoding is defined at all.
+    # Keep the whole run inside the window. Past it the window slides, and a
+    # re-read the ratio would then be measuring is not speculation's cost; the
+    # text there is covered by `test_greedy_spec.PastTheWindow` instead.
     guesses_list = [int(g) for g in args.guesses.split(",") if g.strip()]
     largest = max(guesses_list)
     tokens = min(args.tokens, window - len(ids) - largest)

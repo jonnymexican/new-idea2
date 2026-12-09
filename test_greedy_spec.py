@@ -31,10 +31,11 @@ def toy_model(seed=0, layers=3):
                block_size=BLOCK, dropout=0.0).eval()
 
 
-def spec_decode(model, ids, count, window=BLOCK, draft_layers=1, guesses=4):
+def spec_decode(model, ids, count, window=BLOCK, draft_layers=1, guesses=4,
+                refresh=None):
     decoder = GreedySpeculativeDecoder(model, ids, window,
                                        draft_layers=draft_layers,
-                                       guesses=guesses)
+                                       guesses=guesses, refresh=refresh)
     return list(decoder.tokens(count)), decoder
 
 
@@ -167,6 +168,80 @@ class TheBaselineIsTheDecoderTheAppServes(unittest.TestCase):
         self.assertEqual(
             greedy_uncached(self.model, self.ids, BLOCK, self.count),
             generated[0].tolist()[len(self.ids):])
+
+
+class PastTheWindow(unittest.TestCase):
+    """Past `block_size` the text is a *policy*, not a fact.
+
+    The target runs out of positions once its window is full, so something has to
+    slide. `infer.Decoder` slides by re-reading the last `window - refresh + 1`
+    tokens, and a decoder that re-reads the whole window instead emits different
+    tokens from that point — so "identical to the baseline" means nothing until
+    the baseline's `refresh` is named. This class names it: speculation has to
+    match `infer.Decoder` at the same `refresh`, past the window, on text long
+    enough to force more than one re-anchor.
+
+    The toy model is 32 tokens wide and the prompt is 6, so 40 emitted tokens
+    wrap the window twice at `refresh=8` — the run the old in-window tests could
+    not reach, because they stayed six tokens short of the edge.
+    """
+
+    def setUp(self):
+        self.model = toy_model(seed=7)
+        self.ids = [1, 5, 9, 3, 7, 2]
+        self.count = 40                 # 6 prompt + 40 = 46 > BLOCK
+        self.served = infer.Sampler(temperature=1.0, top_k=1)
+
+    def served_text(self, refresh):
+        decoder = infer.Decoder(self.model, self.ids, BLOCK, self.served,
+                                refresh=refresh)
+        return list(decoder.tokens(self.count))
+
+    def test_the_run_actually_crosses_the_window(self):
+        # Everything below is agreement; this says the edge is really crossed,
+        # so a decoder that never slid could not pass by standing still.
+        self.assertGreater(len(self.ids) + self.count, BLOCK)
+        _, decoder = spec_decode(self.model, self.ids, self.count, guesses=4,
+                                 refresh=8)
+        self.assertGreater(decoder.reads, 2)    # prefill, then at least two slides
+
+    def test_the_cached_baseline_is_the_served_decoder_past_the_window(self):
+        # The reference has to be the decoder the app runs, at the same
+        # `refresh`, or the identical column below would be measuring the wrong
+        # thing past the edge.
+        self.assertEqual(
+            greedy_cached(self.model, self.ids, BLOCK, self.count, refresh=8),
+            self.served_text(8))
+
+    def test_speculation_keeps_the_text_past_the_window(self):
+        for refresh in (1, 4, 8):
+            want = self.served_text(refresh)
+            for layers in (1, 3):
+                for guesses in (2, 4, 6):
+                    got, _ = spec_decode(self.model, self.ids, self.count,
+                                         draft_layers=layers, guesses=guesses,
+                                         refresh=refresh)
+                    self.assertEqual(
+                        got, want,
+                        f"refresh {refresh}, {layers} layers, {guesses} ahead")
+
+    def test_a_one_token_refresh_is_the_strict_slide(self):
+        # `refresh=1` keeps the whole window, which is the uncached loop's
+        # window exactly — so the oldest reference in the repo has to agree too.
+        got, _ = spec_decode(self.model, self.ids, self.count, draft_layers=1,
+                             guesses=4, refresh=1)
+        self.assertEqual(got, greedy_uncached(self.model, self.ids, BLOCK,
+                                              self.count))
+
+    def test_the_refresh_changes_the_text(self):
+        # If two different refreshes produced the same tokens, the tests above
+        # would pass on a decoder that ignored `refresh` and slid by some other
+        # rule. They do not, so the agreement above is about the policy.
+        coarse = greedy_cached(self.model, self.ids, BLOCK, self.count,
+                               refresh=1)
+        loose = greedy_cached(self.model, self.ids, BLOCK, self.count,
+                              refresh=8)
+        self.assertNotEqual(coarse, loose)
 
 
 class TheCheckCanFail(unittest.TestCase):
